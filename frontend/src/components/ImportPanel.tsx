@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, formatBytes, uploadFile, type CsvOptions, type Dataset, type Job, type SniffResult } from "../api";
+import { api, fmt, formatBytes, uploadFile, type CsvOptions, type Dataset, type Job, type SniffResult } from "../api";
 import { useJob } from "../hooks";
 import { JobProgress } from "./JobProgress";
 
@@ -12,6 +12,15 @@ const DELIMS: [string, string][] = [
   ["\t", "Tabulator"],
   ["|", "Pipe |"],
 ];
+
+function fromSniff(res: SniffResult): CsvOptions {
+  return {
+    encoding: "utf-8",
+    delimiter: res.detected.delimiter ?? null,
+    header: res.detected.header ?? null,
+    enclosures: res.enclosures,
+  };
+}
 
 export function ImportPanel({ onImported }: { onImported: (datasetId: string) => void }) {
   const [source, setSource] = useState<Source | null>(null);
@@ -58,14 +67,7 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
       setSource(src);
       setName(up.filename);
       const res = await runSniff(src, { encoding: "utf-8" });
-      if (res?.detected && !res.detected.error) {
-        setOptions({
-          encoding: "utf-8",
-          delimiter: res.detected.delimiter,
-          header: res.detected.header,
-          quote: res.detected.quote ?? null,
-        });
-      }
+      if (res) setOptions(fromSniff(res));
     } catch (e) {
       setError(String((e as Error).message));
     } finally {
@@ -80,9 +82,7 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
     setSource(src);
     setName(f.path.split("/").pop() || f.path);
     const res = await runSniff(src, { encoding: "utf-8" });
-    if (res?.detected && !res.detected.error) {
-      setOptions({ encoding: "utf-8", delimiter: res.detected.delimiter, header: res.detected.header });
-    }
+    if (res) setOptions(fromSniff(res));
   };
 
   const update = (patch: Partial<CsvOptions>) => {
@@ -202,6 +202,11 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
               Defekte Zeilen überspringen
             </label>
           </div>
+          <EnclosurePicker
+            found={sniffed.detected.enclosures ?? []}
+            selected={options.enclosures ?? sniffed.enclosures}
+            onChange={(enclosures) => update({ enclosures })}
+          />
           <h3>Vorschau (erste {sniffed.rows.length} Zeilen)</h3>
           <div className="table-wrap preview">
             <table>
@@ -237,6 +242,48 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
           <JobProgress job={job} label="Import" />
         </>
       )}
+    </div>
+  );
+}
+
+const COMMON_PAIRS: [string, string][] = [
+  ['""', 'Gerade doppelte "…"'],
+  ["''", "Gerade einfache '…'"],
+  ["„“", "Deutsch „…“"],
+  ["“”", "Englisch “…”"],
+  ["«»", "Französisch «…»"],
+  ["»«", "Deutsch »…«"],
+  ["‚‘", "Deutsch einfach ‚…‘"],
+  ["‘’", "Englisch einfach ‘…’"],
+];
+
+/** Auswahl der feldumschließenden Anführungszeichen (erkannte und gängige Paare). */
+function EnclosurePicker({
+  found,
+  selected,
+  onChange,
+}: {
+  found: { key: string; label: string; fields: number }[];
+  selected: string[];
+  onChange: (keys: string[]) => void;
+}) {
+  const shown = new Map<string, string>();
+  for (const f of found) shown.set(f.key, f.label);
+  for (const [k, l] of COMMON_PAIRS) if (!shown.has(k)) shown.set(k, l);
+  for (const k of selected) if (!shown.has(k)) shown.set(k, k);
+  const counts = new Map(found.map((f) => [f.key, f.fields]));
+  const toggle = (k: string, on: boolean) => onChange(on ? [...selected, k] : selected.filter((x) => x !== k));
+  return (
+    <div className="enclosures">
+      <span className="label">Feldumschließende Anführungszeichen</span>
+      {found.length === 0 && <span className="muted">keine erkannt</span>}
+      {[...shown.entries()].map(([k, label]) => (
+        <label key={k} className={`check pill ${counts.has(k) ? "found" : ""}`}>
+          <input type="checkbox" checked={selected.includes(k)} onChange={(e) => toggle(k, e.target.checked)} />
+          {label}
+          {counts.has(k) && <small> · {fmt.format(counts.get(k)!)} Felder</small>}
+        </label>
+      ))}
     </div>
   );
 }

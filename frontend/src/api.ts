@@ -32,10 +32,21 @@ export interface CsvOptions {
   encoding?: string;
   comment?: string | null;
   ignore_errors?: boolean;
+  enclosures?: string[] | null;
+}
+
+export interface EnclosureInfo {
+  key: string;
+  open: string;
+  close: string;
+  label: string;
+  fields: number;
+  share: number;
 }
 
 export interface SniffResult {
-  detected: CsvOptions & { error?: string };
+  detected: Omit<CsvOptions, "enclosures"> & { error?: string; enclosures?: EnclosureInfo[] };
+  enclosures: string[];
   columns: string[];
   rows: (string | null)[][];
   file_size: number;

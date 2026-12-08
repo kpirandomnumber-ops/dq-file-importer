@@ -9,6 +9,10 @@ Server, läuft aber genauso lokal.
 - **Import**: Upload per Browser (gestreamt, mit Fortschritt) oder direkt aus einem
   Serververzeichnis. Trennzeichen, Kopfzeile und Zeichensatz werden erkannt und können
   vor dem Import mit Vorschau angepasst werden. Defekte Zeilen lassen sich überspringen.
+- **Anführungszeichen in allen Sprachvarianten**: feldumschließende Anführungszeichen
+  werden erkannt, auch typografische wie „…“, “…”, ‚…‘, «…», »…«, ‹…›, ”…”, 「…」, 『…』
+  und Vollbreite-Varianten, auch gemischt in einer Datei. Trennzeichen innerhalb solcher
+  Felder bleiben Teil des Werts. Die erkannten Paare sind in der Vorschau an- und abwählbar.
 - **Tabellenansicht**: serverseitig paginiert, Sortierung (auch mehrspaltig, numerisch
   bei Zahlenspalten), Filter pro Spalte, Volltextsuche, Markierung auffälliger Zellen.
 - **Datenqualitäts-Analyse** pro Spalte über *alle* Zeilen: erkannter Typ, leere Felder,
@@ -38,12 +42,15 @@ FastAPI ── Jobs (Hintergrund-Threads: Import, Analyse, Export)
 ```
 
 DuckDB verarbeitet Dateien, die größer als der Arbeitsspeicher sind, und parallelisiert
-über alle Kerne. Richtwert auf 4 Kernen: 800 MB / 10 Mio. Zeilen in ca. 17 s importiert,
+über alle Kerne. Typografische Anführungszeichen kann DuckDB nicht direkt lesen; solche
+Dateien werden vorher gestreamt in Standard-CSV umgeschrieben (ca. 20–25 MB/s, also
+rund 45 s je GB zusätzlich). Richtwert auf 4 Kernen: 800 MB / 10 Mio. Zeilen in ca. 17 s importiert,
 vollständige Analyse (8 Spalten) ca. 45 s, gefilterte und sortierte Seite < 1 s.
 
 | Pfad | Inhalt |
 | --- | --- |
 | `backend/app/importer.py` | CSV-Erkennung und Import |
+| `backend/app/quotes.py` | Erkennung und Vereinheitlichung von Anführungszeichen |
 | `backend/app/query.py` | Paging, Filter, Sortierung, Zellmarkierungen |
 | `backend/app/profiling.py` | Datenqualitäts-Analyse |
 | `backend/app/mapping.py` | Zielschema, Mapping, Validierung |
