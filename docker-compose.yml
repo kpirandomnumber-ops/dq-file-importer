@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # Verzeichnis für den Import großer Dateien direkt vom Server (ohne Upload)
+      DQI_IMPORT_DIR: /import
+      # DQI_DUCKDB_MEMORY_LIMIT: 4GB
+    volumes:
+      - ./data:/data
+      - ./import:/import:ro
