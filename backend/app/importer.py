@@ -7,6 +7,8 @@ verloren zu gehen. Typen werden erst im Mapping festgelegt.
 from __future__ import annotations
 
 import threading
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,157 +22,180 @@ from .storage import DatasetStore
 
 
 class CsvOptions(BaseModel):
+    """Vom Nutzer gesetzte Optionen. None bedeutet jeweils: automatisch erkennen."""
+
     delimiter: str | None = Field(None, description="Trennzeichen, None = automatisch")
-    quote: str | None = None
-    escape: str | None = None
+    # Feldumschließendes Anführungszeichen-Paar (Öffner+Schließer, z. B. '""' oder '„“').
+    # None = automatisch erkennen, "" = keine Umschließung.
+    enclosure: str | None = None
     header: bool | None = None
     skip_rows: int | None = None
     encoding: str = "utf-8"  # utf-8 | utf-16 | latin-1
     comment: str | None = None
     ignore_errors: bool = False
-    # Feldumschließende Anführungszeichen als Paare (Öffner+Schließer, z. B. "„“").
-    # None = automatisch erkennen, [] = keine.
-    enclosures: list[str] | None = None
 
 
-def _read_csv_args(opts: CsvOptions) -> tuple[str, list[Any]]:
-    parts = ["all_varchar = true", "auto_detect = true", "parallel = true"]
+@dataclass
+class Dialect:
+    """Aufgelöste Leseoptionen für eine Datei."""
+
+    delimiter: str
+    pair: quotes.QuotePair | None
+    header: bool | None
+    found: list[dict]
+    delimiter_scores: dict[str, float]
+
+    @property
+    def normalize(self) -> bool:
+        return self.pair is not None and not self.pair.native
+
+    @property
+    def enclosure(self) -> str:
+        return self.pair.key if self.pair else ""
+
+
+def _read_csv_args(
+    opts: CsvOptions, dialect: Dialect, encoding: str | None = None
+) -> tuple[str, list[Any]]:
+    parts = ["all_varchar = true", "parallel = true", "null_padding = true", "strict_mode = false"]
     params: list[Any] = []
 
     def add(name: str, value: Any) -> None:
         parts.append(f"{name} = ?")
         params.append(value)
 
-    if opts.delimiter:
-        add("delim", opts.delimiter)
-    if opts.quote is not None:
-        add("quote", opts.quote)
-    if opts.escape is not None:
-        add("escape", opts.escape)
-    if opts.header is not None:
-        add("header", opts.header)
+    add("delim", dialect.delimiter)
+    if dialect.pair is None:
+        add("quote", "")
+        add("escape", "")
+    else:
+        q = '"' if dialect.normalize else dialect.pair.open
+        add("quote", q)
+        add("escape", q)
+    if dialect.header is not None:
+        add("header", dialect.header)
     if opts.skip_rows is not None:
         add("skip", opts.skip_rows)
     if opts.comment:
         add("comment", opts.comment)
-    if opts.encoding and opts.encoding.lower() not in ("utf-8", "utf8"):
-        add("encoding", opts.encoding)
+    enc = encoding or opts.encoding
+    if enc and enc.lower() not in ("utf-8", "utf8"):
+        add("encoding", enc)
     if opts.ignore_errors:
         parts.append("ignore_errors = true")
         parts.append("store_rejects = true")
     return ", ".join(parts), params
 
 
-def _clean(v: str | None) -> str | None:
-    return None if v in (None, "(empty)") else v
+DELIMITER_CANDIDATES = [",", ";", "\t", "|"]
 
 
-DELIMITER_CANDIDATES = [";", ",", "\t", "|"]
+def _consistency(counts: list[int]) -> tuple[float, int]:
+    """Anteil der Zeilen mit der häufigsten Feldanzahl und diese Anzahl."""
+    if not counts:
+        return 0.0, 0
+    mode = max(set(counts), key=lambda c: (counts.count(c), c))
+    return counts.count(mode) / len(counts), mode
 
 
-def _guess_delimiter(lines: list[str]) -> str:
-    """Einfache Rückfallerkennung: Kandidat mit gleichbleibender, höchster Anzahl je Zeile."""
-    best, score = ",", -1.0
-    for d in DELIMITER_CANDIDATES:
-        counts = [ln.count(d) for ln in lines[:200] if ln.strip()]
-        if not counts or max(counts) == 0:
-            continue
-        common = max(set(counts), key=counts.count)
-        sc = counts.count(common) / len(counts) * (common > 0) + common / 1000
-        if sc > score:
-            best, score = d, sc
-    return best
+def detect_dialect(lines: list[str], opts: CsvOptions) -> Dialect:
+    """Erkennt Trennzeichen und Anführungszeichen gemeinsam.
 
-
-def _sniff_duckdb(con: duckdb.DuckDBPyConnection, path: Path) -> dict[str, Any]:
-    try:
-        row = con.execute(
-            "SELECT Delimiter, Quote, Escape, HasHeader, SkipRows, Comment "
-            "FROM sniff_csv(?, sample_size = 20480)",
-            [str(path)],
-        ).fetchone()
-    except duckdb.Error as exc:
-        return {"error": str(exc)}
-    if not row:
-        return {}
-    return {
-        "delimiter": _clean(row[0]),
-        "quote": _clean(row[1]),
-        "escape": _clean(row[2]),
-        "header": bool(row[3]),
-        "skip_rows": int(row[4] or 0),
-        "comment": _clean(row[5]),
-    }
-
-
-def plan_enclosures(
-    path: Path, opts: CsvOptions, detected: dict[str, Any] | None = None
-) -> tuple[CsvOptions, list[quotes.QuotePair], str, list[dict]]:
-    """Bestimmt Trennzeichen und Anführungszeichen-Paare.
-
-    Rückgabe: (Optionen für DuckDB, Paare, Trennzeichen, gefundene Paare). Wenn die Paare
-    eine Normalisierung erfordern, liest DuckDB anschließend die normalisierte Datei
-    (UTF-8, Standard-Quotes) – die Optionen sind dafür bereits angepasst.
+    Für jedes Trennzeichen wird das passende Anführungszeichen-Paar gesucht; Inhalte
+    innerhalb umschlossener Felder werden beim Zählen ausgeblendet. Gewählt wird das
+    Trennzeichen, bei dem möglichst alle Zeilen gleich viele Felder (> 1) haben.
     """
+    sample = [ln for ln in lines[(opts.skip_rows or 0):][:1000] if ln.strip()]
+    candidates = [opts.delimiter] if opts.delimiter else DELIMITER_CANDIDATES
+    best: tuple[tuple[float, int], str, quotes.QuotePair | None, list[dict]] | None = None
+    scores: dict[str, float] = {}
+    for d in candidates:
+        found = quotes.detect(sample, d)
+        if opts.enclosure is not None:
+            pair = quotes.PAIRS_BY_KEY.get(opts.enclosure) if opts.enclosure else None
+            if opts.enclosure and pair is None:
+                raise ValueError(f"Unbekanntes Anführungszeichen-Paar: {opts.enclosure}")
+        else:
+            pair = quotes.PAIRS_BY_KEY[found[0]["key"]] if found else None
+        rx = quotes._line_regex([pair], d) if pair else None
+        counts = [(rx.sub("X", ln) if rx else ln).count(d) + 1 for ln in sample]
+        share, fields = _consistency(counts)
+        score = share if fields > 1 else 0.0
+        scores[d] = score
+        key = (score, fields)
+        if best is None or key > best[0]:
+            best = (key, d, pair, found)
+    assert best is not None
+    _, delimiter, pair, found = best
+    return Dialect(delimiter=delimiter, pair=pair, header=opts.header, found=found,
+                   delimiter_scores=scores)
+
+
+def _detect_header(con: duckdb.DuckDBPyConnection, path: Path, dialect: Dialect, encoding: str) -> bool:
+    q = "" if dialect.pair is None else ('"' if dialect.normalize else dialect.pair.open)
+    try:
+        args = "delim = ?, quote = ?, escape = ?, null_padding = true, strict_mode = false"
+        params: list[Any] = [str(path), dialect.delimiter, q, q]
+        if encoding.lower() not in ("utf-8", "utf8"):
+            args += ", encoding = ?"
+            params.append(encoding)
+        row = con.execute(f"SELECT HasHeader FROM sniff_csv(?, {args})", params).fetchone()
+        return bool(row[0]) if row else True
+    except duckdb.Error:
+        return True
+
+
+def _write_preview_source(path: Path, opts: CsvOptions, dialect: Dialect, n_lines: int) -> Path:
+    """Anfang der Datei als UTF-8 (bei Bedarf mit vereinheitlichten Anführungszeichen)."""
+    lines = quotes.read_sample(path, opts.encoding, max_lines=n_lines)
+    if dialect.normalize:
+        lines = list(quotes.normalize_lines(lines, [dialect.pair], dialect.delimiter))
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.preview.csv")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return tmp
+
+
+def resolve_dialect(con: duckdb.DuckDBPyConnection, path: Path, opts: CsvOptions) -> Dialect:
     lines = quotes.read_sample(path, opts.encoding)
-    delimiter = opts.delimiter or (detected or {}).get("delimiter")
-    if not delimiter or (lines and not any(delimiter in ln for ln in lines[:200])):
-        # DuckDB erkennt bei typografischen Anführungszeichen teils ein falsches Trennzeichen
-        delimiter = _guess_delimiter(lines)
-    found = quotes.detect(lines, delimiter)
-    keys = opts.enclosures if opts.enclosures is not None else [f["key"] for f in found]
-    pairs = quotes.resolve(keys)
-    effective = opts.model_copy()
-    if quotes.needs_normalization(pairs):
-        effective.delimiter = delimiter
-        effective.quote = '"'
-        effective.escape = '"'
-        effective.encoding = "utf-8"
-    elif pairs:
-        effective.quote = pairs[0].open
-        if opts.escape is None:
-            effective.escape = pairs[0].open
-    elif opts.enclosures is not None:
-        effective.quote = ""  # ausdrücklich keine Umschließung
-    return effective, pairs, delimiter, found
+    dialect = detect_dialect(lines, opts)
+    if dialect.header is None:
+        tmp = _write_preview_source(path, opts, dialect, (opts.skip_rows or 0) + 200)
+        try:
+            dialect.header = _detect_header(con, tmp, dialect, "utf-8")
+        finally:
+            tmp.unlink(missing_ok=True)
+    return dialect
 
 
 def sniff(path: Path, opts: CsvOptions | None = None, preview_rows: int = 20) -> dict:
-    """Erkennt Trennzeichen, Kopfzeile, Anführungszeichen etc. und liefert eine Vorschau."""
+    """Erkennt Trennzeichen, Anführungszeichen und Kopfzeile und liefert eine Vorschau."""
     opts = opts or CsvOptions()
     con = duckdb.connect()
     tmp: Path | None = None
     try:
-        detected = _sniff_duckdb(con, path)
-        effective, pairs, delimiter, found = plan_enclosures(path, opts, detected)
-        detected["delimiter"] = delimiter
-        detected["enclosures"] = found
-        source = path
-        if quotes.needs_normalization(pairs):
-            # Vorschau: nur den Anfang der Datei normalisieren
-            lines = quotes.read_sample(path, opts.encoding, max_lines=(opts.skip_rows or 0) + preview_rows + 50)
-            tmp = path.with_name(path.name + ".preview.csv")
-            tmp.write_text(
-                "\n".join(quotes.normalize_lines(lines, pairs, delimiter)) + "\n", encoding="utf-8"
-            )
-            source = tmp
-            # Kopfzeile auf Basis der normalisierten Daten erkennen
-            redetected = _sniff_duckdb(con, tmp)
-            if "header" in redetected:
-                detected["header"] = redetected["header"]
-        args, params = _read_csv_args(effective)
-        rel = con.execute(
-            f"SELECT * FROM read_csv(?, {args}) LIMIT {int(preview_rows)}", [str(source), *params]
-        )
-        columns = [d[0] for d in rel.description]
-        rows = rel.fetchall()
-        return {
-            "detected": detected,
-            "enclosures": [p.key for p in pairs],
-            "columns": columns,
-            "rows": [list(r) for r in rows],
-            "file_size": path.stat().st_size,
+        dialect = resolve_dialect(con, path, opts)
+        detected = {
+            "delimiter": dialect.delimiter,
+            "enclosure": dialect.enclosure,
+            "header": dialect.header,
+            "enclosures": dialect.found,
         }
+        result: dict[str, Any] = {"detected": detected, "columns": [], "rows": [],
+                                  "enclosure_options": [{"key": p.key, "label": p.label}
+                                                        for p in quotes.QUOTE_PAIRS],
+                                  "file_size": path.stat().st_size, "error": None}
+        # Vorschau immer aus dem (dekodierten) Dateianfang, damit sie zu den Optionen passt
+        tmp = _write_preview_source(path, opts, dialect, (opts.skip_rows or 0) + preview_rows + 50)
+        args, params = _read_csv_args(opts, dialect, encoding="utf-8")
+        try:
+            rel = con.execute(
+                f"SELECT * FROM read_csv(?, {args}) LIMIT {int(preview_rows)}", [str(tmp), *params]
+            )
+            result["columns"] = [d[0] for d in rel.description]
+            result["rows"] = [list(r) for r in rel.fetchall()]
+        except duckdb.Error as exc:
+            result["error"] = str(exc).split("\n")[0]
+        return result
     finally:
         con.close()
         if tmp is not None:
@@ -189,17 +214,20 @@ def run_import(
     normalized: Path | None = None
     try:
         with duckdb.connect() as probe:
-            detected = _sniff_duckdb(probe, path) if not opts.delimiter else {}
-        effective, pairs, delimiter, _ = plan_enclosures(path, opts, detected)
-        source = path
-        if quotes.needs_normalization(pairs):
+            dialect = resolve_dialect(probe, path, opts)
+        source, encoding = path, opts.encoding
+        transcode = opts.encoding.lower() not in ("utf-8", "utf8")
+        if dialect.normalize or transcode:
+            # Typografische Anführungszeichen vereinheitlichen und/oder nach UTF-8
+            # umkodieren (Latin-1 wird als Windows-1252 gelesen, wie in der Vorschau).
             normalized = store.dir(dataset_id) / "normalized.csv"
             quotes.normalize_file(
-                path, normalized, pairs, delimiter, opts.encoding,
-                lambda f: ctx.progress(f * 0.5, "Anführungszeichen werden vereinheitlicht"),
+                path, normalized, [dialect.pair] if dialect.pair else [], dialect.delimiter,
+                opts.encoding,
+                lambda f: ctx.progress(f * 0.5, "Datei wird vorbereitet"),
             )
-            source = normalized
-        args, params = _read_csv_args(effective)
+            source, encoding = normalized, "utf-8"
+        args, params = _read_csv_args(opts, dialect, encoding=encoding)
         base = 0.5 if normalized else 0.0
         with store.cursor(dataset_id) as cur:
             # Fortschritt wird nur bei aktivierter Fortschrittsanzeige ermittelt
@@ -252,7 +280,8 @@ def run_import(
             columns=columns,
             rejected_rows=rejected,
             options=opts.model_dump(),
-            enclosures=[p.key for p in pairs],
+            dialect={"delimiter": dialect.delimiter, "enclosure": dialect.enclosure,
+                     "header": dialect.header},
         )
         return {"row_count": row_count, "columns": len(columns), "rejected_rows": rejected}
     except Exception as exc:

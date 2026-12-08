@@ -25,14 +25,12 @@ export interface Job {
 
 export interface CsvOptions {
   delimiter?: string | null;
-  quote?: string | null;
-  escape?: string | null;
   header?: boolean | null;
   skip_rows?: number | null;
   encoding?: string;
   comment?: string | null;
   ignore_errors?: boolean;
-  enclosures?: string[] | null;
+  enclosure?: string | null;
 }
 
 export interface EnclosureInfo {
@@ -45,8 +43,9 @@ export interface EnclosureInfo {
 }
 
 export interface SniffResult {
-  detected: Omit<CsvOptions, "enclosures"> & { error?: string; enclosures?: EnclosureInfo[] };
-  enclosures: string[];
+  detected: { delimiter: string; enclosure: string; header: boolean; enclosures: EnclosureInfo[] };
+  enclosure_options: { key: string; label: string }[];
+  error: string | null;
   columns: string[];
   rows: (string | null)[][];
   file_size: number;

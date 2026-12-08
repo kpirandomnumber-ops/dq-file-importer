@@ -133,7 +133,4 @@ table.mapping td select + input { margin-top: 4px; }
 .transforms { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .transform { display: inline-flex; align-items: center; gap: 4px; background: var(--accent-soft); border-radius: 6px; padding: 2px 4px 2px 8px; font-size: 12px; }
 .transform input { width: 90px !important; min-width: 0 !important; padding: 2px 6px; font-size: 12px; }
-.enclosures { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 10px 0; }
-.enclosures .label { font-size: 12px; color: var(--muted); margin-right: 4px; }
-label.pill { border: 1px solid var(--border); border-radius: 14px; padding: 3px 10px; color: var(--text); font-size: 13px; gap: 6px; cursor: pointer; }
-label.pill.found { border-color: var(--accent); background: var(--accent-soft); }
+.table-wrap.stale { opacity: .5; }

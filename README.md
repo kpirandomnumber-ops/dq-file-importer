@@ -11,8 +11,10 @@ Server, läuft aber genauso lokal.
   vor dem Import mit Vorschau angepasst werden. Defekte Zeilen lassen sich überspringen.
 - **Anführungszeichen in allen Sprachvarianten**: feldumschließende Anführungszeichen
   werden erkannt, auch typografische wie „…“, “…”, ‚…‘, «…», »…«, ‹…›, ”…”, 「…」, 『…』
-  und Vollbreite-Varianten, auch gemischt in einer Datei. Trennzeichen innerhalb solcher
-  Felder bleiben Teil des Werts. Die erkannten Paare sind in der Vorschau an- und abwählbar.
+  und Vollbreite-Varianten. Trennzeichen und Anführungszeichen werden gemeinsam erkannt;
+  Trennzeichen innerhalb umschlossener Felder bleiben Teil des Werts. In der Vorschau lässt
+  sich das Paar per Auswahlliste festlegen; alle nicht festgelegten Optionen werden bei
+  jeder Änderung neu erkannt.
 - **Tabellenansicht**: serverseitig paginiert, Sortierung (auch mehrspaltig, numerisch
   bei Zahlenspalten), Filter pro Spalte, Volltextsuche, Markierung auffälliger Zellen.
 - **Datenqualitäts-Analyse** pro Spalte über *alle* Zeilen: erkannter Typ, leere Felder,

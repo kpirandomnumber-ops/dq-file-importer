@@ -90,9 +90,11 @@ class DatasetStore:
 
     # --- Profil-Cache ------------------------------------------------------
     def save_profile(self, dataset_id: str, profile: dict) -> None:
-        (self.dir(dataset_id) / "profile.json").write_text(
-            json.dumps(profile, ensure_ascii=False), encoding="utf-8"
-        )
+        # atomar schreiben, damit parallele Leser nie eine halbe Datei sehen
+        path = self.dir(dataset_id) / "profile.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
 
     def get_profile(self, dataset_id: str) -> dict | None:
         p = self.dir(dataset_id) / "profile.json"
@@ -116,7 +118,10 @@ class DatasetStore:
     @contextmanager
     def cursor(self, dataset_id: str) -> Iterator[duckdb.DuckDBPyConnection]:
         """Thread-sicherer Cursor auf die Datensatz-Datenbank."""
-        cur = self._connection(dataset_id).cursor()
+        con = self._connection(dataset_id)
+        # DuckDB lehnt gleichzeitige Aufrufe auf derselben Verbindung ab (auch cursor())
+        with self._lock:
+            cur = con.cursor()
         try:
             yield cur
         finally:

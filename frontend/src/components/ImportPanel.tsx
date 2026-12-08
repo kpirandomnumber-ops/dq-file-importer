@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, fmt, formatBytes, uploadFile, type CsvOptions, type Dataset, type Job, type SniffResult } from "../api";
 import { useJob } from "../hooks";
 import { JobProgress } from "./JobProgress";
@@ -6,68 +6,72 @@ import { JobProgress } from "./JobProgress";
 type Source = { upload_id?: string; server_path?: string; name: string; size: number };
 
 const DELIMS: [string, string][] = [
-  ["", "Automatisch"],
   [",", "Komma ,"],
   [";", "Semikolon ;"],
   ["\t", "Tabulator"],
   ["|", "Pipe |"],
 ];
 
-function fromSniff(res: SniffResult): CsvOptions {
-  return {
-    encoding: "utf-8",
-    delimiter: res.detected.delimiter ?? null,
-    header: res.detected.header ?? null,
-    enclosures: res.enclosures,
-  };
-}
+const delimLabel = (d: string) => DELIMS.find(([v]) => v === d)?.[1] ?? JSON.stringify(d);
+
+// Optionen enthalten nur ausdrückliche Vorgaben; nicht gesetzte Werte erkennt der Server
+// bei jeder Änderung neu (z. B. passt sich die Anführungszeichen-Erkennung an ein neu
+// gewähltes Trennzeichen an).
+const INITIAL: CsvOptions = { encoding: "utf-8" };
 
 export function ImportPanel({ onImported }: { onImported: (datasetId: string) => void }) {
   const [source, setSource] = useState<Source | null>(null);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
-  const [options, setOptions] = useState<CsvOptions>({ encoding: "utf-8" });
+  const [options, setOptions] = useState<CsvOptions>(INITIAL);
   const [sniffed, setSniffed] = useState<SniffResult | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [jobId, setJobId] = useState<string | null>(null);
   const [datasetId, setDatasetId] = useState<string | null>(null);
   const [serverFiles, setServerFiles] = useState<{ path: string; size: number }[]>([]);
+  const requestSeq = useRef(0);
 
   useEffect(() => {
     api.get<{ path: string; size: number }[]>("/server-files").then(setServerFiles).catch(() => {});
   }, []);
 
+  // Vorschau neu laden, sobald Datei oder Optionen sich ändern. Antworten älterer
+  // Anfragen werden verworfen, damit die Ansicht immer zu den aktuellen Optionen passt.
+  useEffect(() => {
+    if (!source) return;
+    const seq = ++requestSeq.current;
+    setLoading(true);
+    setError(null);
+    api
+      .post<SniffResult>("/sniff", { upload_id: source.upload_id, server_path: source.server_path, options })
+      .then((res) => {
+        if (seq !== requestSeq.current) return;
+        setSniffed(res);
+        setError(res.error ? `Vorschau mit diesen Einstellungen nicht lesbar: ${res.error}` : null);
+      })
+      .catch((e) => {
+        if (seq !== requestSeq.current) return;
+        setSniffed(null);
+        setError(String((e as Error).message));
+      })
+      .finally(() => seq === requestSeq.current && setLoading(false));
+  }, [source, options]);
+
   const job = useJob(jobId, (j: Job) => {
     if (j.status === "done" && datasetId) onImported(datasetId);
   });
 
-  const runSniff = async (src: Source, opts: CsvOptions) => {
-    setError(null);
-    try {
-      const res = await api.post<SniffResult>("/sniff", {
-        upload_id: src.upload_id,
-        server_path: src.server_path,
-        options: opts,
-      });
-      setSniffed(res);
-      return res;
-    } catch (e) {
-      setError(String((e as Error).message));
-      return null;
-    }
-  };
-
   const onFile = async (file: File) => {
     setError(null);
     setSniffed(null);
+    setSource(null);
     setUploadPct(0);
     try {
       const up = await uploadFile(file, setUploadPct);
-      const src = { upload_id: up.upload_id, name: up.filename, size: up.size };
-      setSource(src);
+      setOptions(INITIAL);
       setName(up.filename);
-      const res = await runSniff(src, { encoding: "utf-8" });
-      if (res) setOptions(fromSniff(res));
+      setSource({ upload_id: up.upload_id, name: up.filename, size: up.size });
     } catch (e) {
       setError(String((e as Error).message));
     } finally {
@@ -75,21 +79,16 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
     }
   };
 
-  const onServerFile = async (path: string) => {
+  const onServerFile = (path: string) => {
     const f = serverFiles.find((x) => x.path === path);
     if (!f) return;
-    const src = { server_path: f.path, name: f.path, size: f.size };
-    setSource(src);
+    setSniffed(null);
+    setOptions(INITIAL);
     setName(f.path.split("/").pop() || f.path);
-    const res = await runSniff(src, { encoding: "utf-8" });
-    if (res) setOptions(fromSniff(res));
+    setSource({ server_path: f.path, name: f.path, size: f.size });
   };
 
-  const update = (patch: Partial<CsvOptions>) => {
-    const next = { ...options, ...patch };
-    setOptions(next);
-    if (source) runSniff(source, next);
-  };
+  const update = (patch: Partial<CsvOptions>) => setOptions((o) => ({ ...o, ...patch }));
 
   const startImport = async () => {
     if (!source) return;
@@ -109,6 +108,10 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
   };
 
   const importing = jobId && job?.status !== "failed";
+  const det = sniffed?.detected;
+  const found = new Map((det?.enclosures ?? []).map((e) => [e.key, e.fields]));
+  const encLabel = (key: string) =>
+    key === "" ? "keine" : sniffed?.enclosure_options.find((o) => o.key === key)?.label ?? key;
 
   return (
     <div className="card">
@@ -147,22 +150,42 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
           </div>
         </div>
       )}
-      {error && <div className="alert error">{error}</div>}
 
-      {source && sniffed && (
+      {source && (
         <>
           <div className="row options">
             <label>
               Trennzeichen
-              <select value={options.delimiter ?? ""} onChange={(e) => update({ delimiter: e.target.value || null })}>
+              <select
+                value={options.delimiter ?? ""}
+                onChange={(e) => update({ delimiter: e.target.value || null })}
+                disabled={!!importing}
+              >
+                <option value="">Automatisch{det && !options.delimiter ? ` (${delimLabel(det.delimiter)})` : ""}</option>
                 {DELIMS.map(([v, l]) => (
                   <option key={l} value={v}>
                     {l}
                   </option>
                 ))}
-                {options.delimiter && !DELIMS.some(([v]) => v === options.delimiter) && (
-                  <option value={options.delimiter}>{options.delimiter}</option>
-                )}
+              </select>
+            </label>
+            <label>
+              Anführungszeichen
+              <select
+                value={options.enclosure ?? "auto"}
+                onChange={(e) => update({ enclosure: e.target.value === "auto" ? null : e.target.value })}
+                disabled={!!importing}
+              >
+                <option value="auto">
+                  Automatisch{det && options.enclosure == null ? ` (${encLabel(det.enclosure)})` : ""}
+                </option>
+                <option value="">Keine</option>
+                {(sniffed?.enclosure_options ?? []).map((o) => (
+                  <option key={o.key} value={o.key}>
+                    {o.label}
+                    {found.has(o.key) ? ` · ${fmt.format(found.get(o.key)!)} Felder erkannt` : ""}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
@@ -170,17 +193,20 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
               <select
                 value={options.header == null ? "" : String(options.header)}
                 onChange={(e) => update({ header: e.target.value === "" ? null : e.target.value === "true" })}
+                disabled={!!importing}
               >
-                <option value="">Automatisch</option>
+                <option value="">
+                  Automatisch{det && options.header == null ? ` (${det.header ? "ja" : "nein"})` : ""}
+                </option>
                 <option value="true">Ja</option>
                 <option value="false">Nein</option>
               </select>
             </label>
             <label>
               Zeichensatz
-              <select value={options.encoding} onChange={(e) => update({ encoding: e.target.value })}>
+              <select value={options.encoding} onChange={(e) => update({ encoding: e.target.value })} disabled={!!importing}>
                 <option value="utf-8">UTF-8</option>
-                <option value="latin-1">Latin-1 / Windows</option>
+                <option value="latin-1">Latin-1 / Windows-1252</option>
                 <option value="utf-16">UTF-16</option>
               </select>
             </label>
@@ -191,6 +217,7 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
                 min={0}
                 value={options.skip_rows ?? ""}
                 onChange={(e) => update({ skip_rows: e.target.value === "" ? null : Number(e.target.value) })}
+                disabled={!!importing}
               />
             </label>
             <label className="check">
@@ -198,92 +225,53 @@ export function ImportPanel({ onImported }: { onImported: (datasetId: string) =>
                 type="checkbox"
                 checked={!!options.ignore_errors}
                 onChange={(e) => update({ ignore_errors: e.target.checked })}
+                disabled={!!importing}
               />
               Defekte Zeilen überspringen
             </label>
           </div>
-          <EnclosurePicker
-            found={sniffed.detected.enclosures ?? []}
-            selected={options.enclosures ?? sniffed.enclosures}
-            onChange={(enclosures) => update({ enclosures })}
-          />
-          <h3>Vorschau (erste {sniffed.rows.length} Zeilen)</h3>
-          <div className="table-wrap preview">
-            <table>
-              <thead>
-                <tr>
-                  {sniffed.columns.map((c) => (
-                    <th key={c}>{c}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {sniffed.rows.map((r, i) => (
-                  <tr key={i}>
-                    {r.map((v, j) => (
-                      <td key={j} className={v == null ? "null" : ""}>
-                        {v ?? ""}
-                      </td>
+          {error && <div className="alert error">{error}</div>}
+          <h3>
+            Vorschau{sniffed && sniffed.rows.length > 0 && ` (erste ${sniffed.rows.length} Zeilen, ${sniffed.columns.length} Spalten)`}
+            {loading && <span className="muted"> · wird aktualisiert…</span>}
+          </h3>
+          {sniffed && sniffed.columns.length > 0 && (
+            <div className={`table-wrap preview ${loading ? "stale" : ""}`}>
+              <table>
+                <thead>
+                  <tr>
+                    {sniffed.columns.map((c, i) => (
+                      <th key={i}>{c}</th>
                     ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {sniffed.rows.map((r, i) => (
+                    <tr key={i}>
+                      {r.map((v, j) => (
+                        <td key={j} className={v == null ? "null" : ""}>
+                          {v ?? ""}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
           <div className="row">
             <label>
               Name
               <input value={name} onChange={(e) => setName(e.target.value)} />
             </label>
-            <button className="primary" onClick={startImport} disabled={!!importing}>
+            <button className="primary" onClick={startImport} disabled={!!importing || loading || !sniffed || !!sniffed.error}>
               Importieren
             </button>
           </div>
           <JobProgress job={job} label="Import" />
         </>
       )}
-    </div>
-  );
-}
-
-const COMMON_PAIRS: [string, string][] = [
-  ['""', 'Gerade doppelte "…"'],
-  ["''", "Gerade einfache '…'"],
-  ["„“", "Deutsch „…“"],
-  ["“”", "Englisch “…”"],
-  ["«»", "Französisch «…»"],
-  ["»«", "Deutsch »…«"],
-  ["‚‘", "Deutsch einfach ‚…‘"],
-  ["‘’", "Englisch einfach ‘…’"],
-];
-
-/** Auswahl der feldumschließenden Anführungszeichen (erkannte und gängige Paare). */
-function EnclosurePicker({
-  found,
-  selected,
-  onChange,
-}: {
-  found: { key: string; label: string; fields: number }[];
-  selected: string[];
-  onChange: (keys: string[]) => void;
-}) {
-  const shown = new Map<string, string>();
-  for (const f of found) shown.set(f.key, f.label);
-  for (const [k, l] of COMMON_PAIRS) if (!shown.has(k)) shown.set(k, l);
-  for (const k of selected) if (!shown.has(k)) shown.set(k, k);
-  const counts = new Map(found.map((f) => [f.key, f.fields]));
-  const toggle = (k: string, on: boolean) => onChange(on ? [...selected, k] : selected.filter((x) => x !== k));
-  return (
-    <div className="enclosures">
-      <span className="label">Feldumschließende Anführungszeichen</span>
-      {found.length === 0 && <span className="muted">keine erkannt</span>}
-      {[...shown.entries()].map(([k, label]) => (
-        <label key={k} className={`check pill ${counts.has(k) ? "found" : ""}`}>
-          <input type="checkbox" checked={selected.includes(k)} onChange={(e) => toggle(k, e.target.checked)} />
-          {label}
-          {counts.has(k) && <small> · {fmt.format(counts.get(k)!)} Felder</small>}
-        </label>
-      ))}
+      {!source && error && <div className="alert error">{error}</div>}
     </div>
   );
 }

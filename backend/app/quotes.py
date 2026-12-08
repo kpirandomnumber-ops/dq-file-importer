@@ -178,7 +178,10 @@ def normalize_file(
     encoding: str,
     on_progress: Callable[[float], None] | None = None,
 ) -> None:
-    """Schreibt src als UTF-8 mit Standard-Quotes nach dst (gestreamt, zeilenweise)."""
+    """Schreibt src als UTF-8 nach dst (gestreamt).
+
+    Bei nicht nativen Paaren werden die Anführungszeichen dabei vereinheitlicht.
+    """
     size = max(1, src.stat().st_size)
     decoder = codecs.getincrementaldecoder(py_encoding(encoding))(errors="replace")
     done = 0
@@ -194,7 +197,10 @@ def normalize_file(
                 block = block.replace("\r\n", "\n")
                 if not block.endswith("\n"):
                     block += "\n"
-                fout.write(normalize_text(block[:-1], pairs, delimiter))
+                if pairs and needs_normalization(pairs):
+                    fout.write(normalize_text(block[:-1], pairs, delimiter))
+                else:  # nur Umkodierung nach UTF-8
+                    fout.write(block[:-1])
                 fout.write("\n")
             done += len(chunk)
             if on_progress:
